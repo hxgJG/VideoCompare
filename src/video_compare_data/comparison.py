@@ -302,6 +302,13 @@ class ReferenceLibrary:
             query["text"] = self.text_index.recover_subtitles(job_id, query["text"])
         report = None
         if video_path is not None and query["frames"] and not audit_lexical:
+            if visual_only and self.vector_index is not None and 2 <= query["duration_s"] <= SSCD_SHORT_QUERY_MAX_SECONDS:
+                try:
+                    report = self._compare_windows(query, job_id, video_path)
+                except Exception:
+                    logger.warning("短视频窗口检索失败，继续常规查重 job=%s", job_id, exc_info=True)
+                if report is not None:
+                    return report
             try:
                 panels = detect_video_panels(video_path, query["duration_s"])
                 if panels is not None:
@@ -336,6 +343,25 @@ class ReferenceLibrary:
                     logger.exception("短片段时间精校未完成 job=%s", job_id)
                     report["warnings"].append("短片段时间精校未完成，保留已有定位。")
         return report
+
+    def _compare_windows(self, query, job_id, path):
+        from .visual_windows import search_windows
+
+        self.prepare_binary_index()
+        index = self.vector_index
+        if not index.encoder or not index.isc21_encoder or index.encoder.crop_and_fit:
+            return None
+        hits = search_windows(self, path, query, job_id)
+        if not hits:
+            return None
+        with closing(self.connect()) as db:
+            if query["sha256"] and db.execute(
+                "SELECT id FROM reference_video WHERE source_hash = ? AND id != ? LIMIT 1",
+                (query["sha256"], job_id),
+            ).fetchone():
+                return None
+            counts = self._visual_counts(db, job_id)
+        return self._report(job_id, counts, _deduplicate_comparison_hits(hits), "milvus", ["sscd", "isc21"], "none", [])
 
     def _compare_panels(self, query, job_id, filename, video_path: Path, panels: VideoPanels) -> dict:
         ffmpeg = FFmpegService(AnalysisConfig.from_env())
@@ -397,6 +423,15 @@ class ReferenceLibrary:
         report["hit_count"] = len(hits)
         report["hits"] = _rank_visual_hits(hits)[:100]
         return report
+
+    @staticmethod
+    def _visual_counts(db, job_id):
+        scope = db.execute(
+            "SELECT COUNT(*) AS episodes, COUNT(CASE WHEN frame_count != 0 THEN 1 END) AS visual_count, "
+            "COUNT(CASE WHEN text_count != 0 THEN 1 END) AS text_count "
+            "FROM reference_video WHERE id != ?", (job_id,),
+        ).fetchone()
+        return scope["episodes"], scope["visual_count"], scope["text_count"]
 
     def _visual_reference_rows(self, db, columns, job_id, source_hash, candidates):
         rows = {}
@@ -532,12 +567,7 @@ class ReferenceLibrary:
             if visual_candidates_only:
                 if self.storage is None:
                     db.execute("BEGIN")
-                scope = db.execute(
-                    "SELECT COUNT(*) AS episodes, COUNT(CASE WHEN frame_count != 0 THEN 1 END) AS visual_count, "
-                    "COUNT(CASE WHEN text_count != 0 THEN 1 END) AS text_count "
-                    "FROM reference_video WHERE id != ?", (job_id,),
-                ).fetchone()
-                total, visual, text = scope["episodes"], scope["visual_count"], scope["text_count"]
+                total, visual, text = self._visual_counts(db, job_id)
                 rows = self._visual_reference_rows(db, columns, job_id, query["sha256"], candidates)
             else:
                 rows = db.execute(f"SELECT {columns} FROM reference_video WHERE id != ? ORDER BY id", (job_id,))
@@ -615,7 +645,17 @@ class ReferenceLibrary:
         for hit in hits + shadow_hits:
             hit.pop("pre_alignment_coverage", None)
         hits = _deduplicate_comparison_hits(hits)
-        report = {
+        report = self._report(job_id, (total, visual, text), hits, "milvus" if candidates is not None else "sqlite",
+                              searched_models, text_backend, warnings)
+        if audit_lexical:
+            report["lexical_audit"] = _lexical_audit(text_audit.get("cues", []), hits,
+                                                    _deduplicate_comparison_hits(shadow_hits))
+        return report
+
+    @staticmethod
+    def _report(job_id, counts, hits, backend, searched_models, text_backend, warnings):
+        total, visual, text = counts
+        return {
             "schema_version": "1.0",
             "job_id": job_id,
             "revision": uuid4().hex,
@@ -623,16 +663,12 @@ class ReferenceLibrary:
             "scope": {"episodes": total, "visual": visual, "text": text},
             "hit_count": len(hits),
             "hits": _rank_visual_hits(hits)[:100],
-            "visual_backend": "milvus" if candidates is not None else "sqlite",
+            "visual_backend": backend,
             "visual_models": searched_models,
             "text_backend": text_backend,
             "bge_vector_store": "milvus" if text_backend.endswith("+bge") else None,
             "warnings": warnings,
         }
-        if audit_lexical:
-            report["lexical_audit"] = _lexical_audit(text_audit.get("cues", []), hits,
-                                                    _deduplicate_comparison_hits(shadow_hits))
-        return report
 
     def _align_local_candidates(self, query, candidates, hits, embeddings):
         index = self.vector_index
